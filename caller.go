@@ -29,6 +29,12 @@ func NewAICallSession(call *meowcaller.Call) *AICallSession {
 	}
 }
 
+func (s *AICallSession) active() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.IsActive
+}
+
 func (s *AICallSession) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -56,7 +62,7 @@ func (s *AICallSession) StartVoiceLoop() {
 		default:
 		}
 
-		if !s.IsActive || s.Call.State() != meowcaller.CallPhaseActive {
+		if !s.active() || s.Call.State() != meowcaller.CallPhaseActive {
 			log.Printf("[AI Call] Call ended or inactive. Stopping voice loop.")
 			return
 		}
@@ -162,9 +168,10 @@ func (s *AICallSession) speakText(text string) {
 	defer src.Close()
 
 	doneChan := make(chan struct{})
+	var finishOnce sync.Once
 	player := meowcaller.NewPlayer()
 	player.OnFinish(func() {
-		close(doneChan)
+		finishOnce.Do(func() { close(doneChan) })
 	})
 
 	s.Call.Subscribe(player)

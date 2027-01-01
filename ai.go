@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -56,7 +57,12 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 		return "", fmt.Errorf("GEMINI_API key is not configured")
 	}
 
-	c.History = append(c.History, GeminiContent{
+	// Build the request from history + this prompt without mutating
+	// history yet, so a failed call does not leave a dangling user turn
+	// that gets resent (duplicated) on the next round.
+	contents := make([]GeminiContent, 0, len(c.History)+1)
+	contents = append(contents, c.History...)
+	contents = append(contents, GeminiContent{
 		Role:  "user",
 		Parts: []GeminiPart{{Text: userPrompt}},
 	})
@@ -67,7 +73,7 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 	}
 
 	reqBody := GeminiRequest{
-		Contents: c.History,
+		Contents: contents,
 		SystemInstruction: &GeminiSystemInstruction{
 			Parts: []GeminiPart{{Text: sysPrompt}},
 		},
@@ -103,13 +109,16 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 	var respBytes []byte
 
 	for _, modelName := range modelsToTry {
-		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", modelName, apiKey)
+		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", modelName)
 		req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBytes))
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
+		// API key in a header, not the URL query, so it cannot leak
+		// into logs, proxies, or error messages that echo the URL.
+		req.Header.Set("x-goog-api-key", apiKey)
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -117,7 +126,7 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 			continue
 		}
 
-		b, err := io.ReadAll(resp.Body)
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 
 		if err != nil {
@@ -151,13 +160,25 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 		return "", fmt.Errorf("empty response candidate from Gemini")
 	}
 
-	reply := geminiResp.Candidates[0].Content.Parts[0].Text
+	var replyBuilder strings.Builder
+	for _, part := range geminiResp.Candidates[0].Content.Parts {
+		replyBuilder.WriteString(part.Text)
+	}
+	reply := strings.TrimSpace(replyBuilder.String())
+	if reply == "" {
+		return "", fmt.Errorf("empty response text from Gemini")
+	}
 
-	// Append assistant response to history
-	c.History = append(c.History, GeminiContent{
+	// Commit both turns only after a successful response, and keep
+	// history bounded so long calls do not grow the prompt forever.
+	c.History = append(contents, GeminiContent{
 		Role:  "model",
 		Parts: []GeminiPart{{Text: reply}},
 	})
+	const maxHistoryTurns = 20
+	if len(c.History) > maxHistoryTurns {
+		c.History = c.History[len(c.History)-maxHistoryTurns:]
+	}
 
 	return reply, nil
 }

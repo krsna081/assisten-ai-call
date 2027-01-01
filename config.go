@@ -175,23 +175,32 @@ func LoadConfig() *Config {
 	return AppConfig
 }
 
+// normalizePhone keeps digits only, dropping JID suffixes like
+// "@s.whatsapp.net" or device parts like ":12".
+func normalizePhone(s string) string {
+	s = strings.Split(s, "@")[0]
+	s = strings.Split(s, ":")[0]
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func IsOwner(sender string) bool {
 	if len(AppConfig.Owners) == 0 {
 		return true
 	}
-	cleanedSender := strings.TrimPrefix(sender, "+")
-	cleanedSender = strings.Split(cleanedSender, "@")[0]
-	cleanedSender = strings.Split(cleanedSender, ".")[0]
-	cleanedSender = strings.TrimSpace(cleanedSender)
-
+	cleanedSender := normalizePhone(sender)
+	if cleanedSender == "" {
+		return false
+	}
 	for _, owner := range AppConfig.Owners {
-		cleanedOwner := strings.TrimPrefix(owner, "+")
-		cleanedOwner = strings.Split(cleanedOwner, "@")[0]
-		cleanedOwner = strings.TrimSpace(cleanedOwner)
-		if cleanedOwner == "" {
-			continue
-		}
-		if cleanedSender == cleanedOwner || strings.HasSuffix(cleanedSender, cleanedOwner) || strings.HasPrefix(cleanedSender, cleanedOwner) {
+		// Exact match only: prefix/suffix matching let any number that
+		// merely starts or ends with an owner's number pass as owner.
+		if cleanedSender == normalizePhone(owner) {
 			return true
 		}
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
@@ -93,7 +94,11 @@ func GenerateTTS(text string) (string, error) {
 			return nPath, nil
 		}
 		fmt.Printf("[TTS] NexRay Gemini TTS failed. Attempting Edge TTS Fallback...\n")
-		fallthrough
+		edgePath := filepath.Join(".", "temp", fmt.Sprintf("tts_edge_fb_%s.mp3", sessionHash))
+		if aPath, eErr := generateEdgeTTS(text, "id-ID-GadisNeural", sessionHash, edgePath); eErr == nil {
+			return aPath, nil
+		}
+		return generateGoogleTTS(text, filepath.Join(".", "temp", fmt.Sprintf("tts_google_%s.mp3", sessionHash)))
 
 	case "edgetts":
 		tempOutPath := filepath.Join(".", "temp", fmt.Sprintf("tts_edge_%s.mp3", sessionHash))
@@ -106,7 +111,7 @@ func GenerateTTS(text string) (string, error) {
 			return audioPath, nil
 		}
 		fmt.Printf("[TTS] Edge TTS failed (%v). Attempting Google Translate TTS fallback...\n", err)
-		fallthrough
+		return generateGoogleTTS(text, filepath.Join(".", "temp", fmt.Sprintf("tts_google_%s.mp3", sessionHash)))
 
 	case "elevenlabs":
 		tempOutPath := filepath.Join(".", "temp", fmt.Sprintf("tts_eleven_%s.mp3", sessionHash))
@@ -120,7 +125,7 @@ func GenerateTTS(text string) (string, error) {
 		if aPath, eErr := generateEdgeTTS(text, "id-ID-GadisNeural", sessionHash, edgePath); eErr == nil {
 			return aPath, nil
 		}
-		fallthrough
+		return generateGoogleTTS(text, filepath.Join(".", "temp", fmt.Sprintf("tts_google_%s.mp3", sessionHash)))
 
 	case "openai":
 		tempOutPath := filepath.Join(".", "temp", fmt.Sprintf("tts_openai_%s.mp3", sessionHash))
@@ -137,7 +142,7 @@ func GenerateTTS(text string) (string, error) {
 		if aPath, eErr := generateEdgeTTS(text, "id-ID-GadisNeural", sessionHash, edgePath); eErr == nil {
 			return aPath, nil
 		}
-		fallthrough
+		return generateGoogleTTS(text, filepath.Join(".", "temp", fmt.Sprintf("tts_google_%s.mp3", sessionHash)))
 
 	case "animetts":
 		char := AppConfig.TTSCharacter
@@ -158,7 +163,7 @@ func GenerateTTS(text string) (string, error) {
 		if aPath, eErr := generateEdgeTTS(text, "id-ID-GadisNeural", sessionHash, edgePath); eErr == nil {
 			return aPath, nil
 		}
-		fallthrough
+		return generateGoogleTTS(text, filepath.Join(".", "temp", fmt.Sprintf("tts_google_%s.mp3", sessionHash)))
 
 	case "google":
 		tempOutPath := filepath.Join(".", "temp", fmt.Sprintf("tts_google_%s.mp3", sessionHash))
@@ -208,12 +213,13 @@ func generateGeminiTTS(text, voice, sessionHash, outputPath string) (string, err
 		return "", err
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=%s", apiKey)
+	url := "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent"
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBytes))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", apiKey)
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
@@ -223,7 +229,7 @@ func generateGeminiTTS(text, voice, sessionHash, outputPath string) (string, err
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return "", fmt.Errorf("gemini TTS API returned status %d: %s", resp.StatusCode, string(b))
 	}
 
@@ -313,19 +319,31 @@ func generateEdgeTTS(text, voice, sessionHash, outputPath string) (string, error
 		pitch = "+0Hz"
 	}
 
-	cmd := exec.Command("node", "-e", fmt.Sprintf(`
+	// Constant script with values passed via environment: interpolating
+	// user text into JS source is fragile (quoting) and unsafe. A hard
+	// timeout keeps a hung node process from stalling the call forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "-e", `
 const { EdgeTTS } = require("node-edge-tts");
 (async () => {
   try {
-    const tts = new EdgeTTS({ voice: %q, lang: "id-ID", outputFormat: "audio-24khz-48kbitrate-mono-mp3", rate: %q, pitch: %q });
-    await tts.ttsPromise(%q, %q);
+    const tts = new EdgeTTS({ voice: process.env.TTS_VOICE_ARG, lang: "id-ID", outputFormat: "audio-24khz-48kbitrate-mono-mp3", rate: process.env.TTS_RATE_ARG, pitch: process.env.TTS_PITCH_ARG });
+    await tts.ttsPromise(process.env.TTS_TEXT_ARG, process.env.TTS_OUT_ARG);
     process.exit(0);
   } catch(e) {
     console.error(e);
     process.exit(1);
   }
 })();
-`, voice, rateStr, pitch, text, outputPath))
+`)
+	cmd.Env = append(os.Environ(),
+		"TTS_VOICE_ARG="+voice,
+		"TTS_RATE_ARG="+rateStr,
+		"TTS_PITCH_ARG="+pitch,
+		"TTS_TEXT_ARG="+text,
+		"TTS_OUT_ARG="+outputPath,
+	)
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -589,8 +607,15 @@ func downloadFile(fileURL, outputPath string) error {
 	}
 	defer out.Close()
 
-	_, err = io.Copy(out, resp.Body)
-	return err
+	// Cap downloads at 25 MB so a hostile/broken endpoint cannot fill disk.
+	n, err := io.Copy(out, io.LimitReader(resp.Body, 25<<20))
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("downloaded file is empty")
+	}
+	return nil
 }
 
 type NexrayTTSResponse struct {

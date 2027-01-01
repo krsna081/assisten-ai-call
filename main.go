@@ -37,7 +37,7 @@ func main() {
 	log.Printf("[Config] TTS Character: %s", cfg.TTSCharacter)
 	log.Printf("[Config] TTS Speed: %.1f", cfg.TTSSpeed)
 	if len(cfg.Owners) > 0 {
-		log.Printf("[Config] Owners configured: %v", cfg.Owners)
+		log.Printf("[Config] Owners configured: %d number(s)", len(cfg.Owners))
 	} else {
 		log.Println("[Config] Owners: Public (Anyone can call)")
 	}
@@ -195,7 +195,8 @@ func handleMessage(client *whatsmeow.Client, callerClient *meowcaller.Client, ms
 	case "!owner", ".owner":
 		var ownerText string
 		if len(AppConfig.Owners) > 0 {
-			ownerText = fmt.Sprintf("👑 *DAFTAR OWNER BOT:*\n• %s\n\n_Hanya nomor terdaftar di atas yang dapat menggunakan perintah panggilan AI._", strings.Join(AppConfig.Owners, "\n• "))
+			// Never broadcast owner numbers to whoever asks.
+			ownerText = fmt.Sprintf("👑 *STATUS BOT:* Terbatas untuk %d owner terdaftar.\n\n_Hanya owner yang dapat menggunakan perintah panggilan AI._", len(AppConfig.Owners))
 		} else {
 			ownerText = "🔓 *STATUS BOT:* Publik (Siapa saja dapat melakukan panggilan AI)."
 		}
@@ -252,13 +253,10 @@ func handleMessage(client *whatsmeow.Client, callerClient *meowcaller.Client, ms
 			return
 		}
 
-		targetNum := fields[1]
-		targetNum = strings.TrimPrefix(targetNum, "+")
-		targetNum = strings.ReplaceAll(targetNum, "-", "")
-		targetNum = strings.ReplaceAll(targetNum, " ", "")
+		targetNum := normalizePhone(fields[1])
 
-		if targetNum == "" {
-			sendReply(client, msg, "Gunakan format: !aicall 628xxxxxxxx")
+		if len(targetNum) < 9 || len(targetNum) > 15 {
+			sendReply(client, msg, "Nomor tidak valid. Gunakan format: !aicall 628xxxxxxxx")
 			return
 		}
 
