@@ -18,14 +18,68 @@ type AICallSession struct {
 	IsActive     bool
 	mu           sync.Mutex
 	stopChan     chan struct{}
+	peer         string
+	startedAt    time.Time
+	memory       *MemoryStore
+	// sendSummary delivers the after-call summary to the caller on
+	// WhatsApp; set by main, nil disables delivery.
+	sendSummary func(phone, text string)
+	finished    bool
 }
 
-func NewAICallSession(call *meowcaller.Call) *AICallSession {
+func NewAICallSession(call *meowcaller.Call, memory *MemoryStore, sendSummary func(phone, text string)) *AICallSession {
+	peer := normalizePhone(call.Peer().User)
+	conv := NewConversation()
+	if memory != nil {
+		if m := memory.Get(peer); m != nil {
+			conv.MemoryContext = m.Context()
+			log.Printf("[Memory] Loaded memory for caller (calls so far: %d)", m.CallCount)
+		}
+	}
 	return &AICallSession{
 		Call:         call,
-		Conversation: NewConversation(),
+		Conversation: conv,
 		IsActive:     true,
 		stopChan:     make(chan struct{}),
+		peer:         peer,
+		startedAt:    time.Now(),
+		memory:       memory,
+		sendSummary:  sendSummary,
+	}
+}
+
+// finish runs once when the call ends: summarize, persist per-caller
+// memory, and send the summary to the caller on WhatsApp.
+func (s *AICallSession) finish() {
+	s.mu.Lock()
+	if s.finished {
+		s.mu.Unlock()
+		return
+	}
+	s.finished = true
+	s.mu.Unlock()
+
+	history := s.Conversation.History
+	if len(history) == 0 {
+		return
+	}
+	previous := ""
+	if s.memory != nil {
+		if m := s.memory.Get(s.peer); m != nil {
+			previous = m.Summary
+		}
+	}
+	summary := SummarizeCall(history, previous)
+	if s.memory != nil {
+		if err := s.memory.RecordCall(s.peer, summary); err != nil {
+			log.Printf("[Memory] Failed to save caller memory: %v", err)
+		}
+	}
+	if s.sendSummary != nil && AppConfig.SummaryAfterCall {
+		dur := time.Since(s.startedAt).Truncate(time.Second)
+		text := "📞 *Ringkasan panggilan* (" + dur.String() + ")\n\n" + summary +
+			"\n\n_Ringkasan ini kusimpan sebagai ingatan untuk panggilan berikutnya. Ketik !forget untuk menghapus ingatanmu._"
+		s.sendSummary(s.peer, text)
 	}
 }
 
@@ -37,10 +91,14 @@ func (s *AICallSession) active() bool {
 
 func (s *AICallSession) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	wasActive := s.IsActive
 	if s.IsActive {
 		s.IsActive = false
 		close(s.stopChan)
+	}
+	s.mu.Unlock()
+	if wasActive {
+		go s.finish()
 	}
 }
 
@@ -50,6 +108,9 @@ func (s *AICallSession) StartVoiceLoop() {
 
 	// 1. Play initial welcome greeting
 	initialGreeting := "Halo! Saya adalah AI Asisten. Silakan bicara, saya mendengarkan."
+	if s.Conversation.MemoryContext != "" {
+		initialGreeting = "Halo, senang bicara lagi denganmu! Silakan, saya mendengarkan."
+	}
 	s.speakText(initialGreeting)
 
 	// 2. Main interactive conversation loop

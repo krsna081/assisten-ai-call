@@ -42,6 +42,9 @@ type GeminiResponse struct {
 
 type Conversation struct {
 	History []GeminiContent
+	// MemoryContext is the per-caller memory block appended to the
+	// system prompt so the assistant remembers previous calls.
+	MemoryContext string
 }
 
 func NewConversation() *Conversation {
@@ -71,7 +74,34 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 	if sysPrompt == "" {
 		sysPrompt = DefaultSystemPrompt
 	}
+	sysPrompt += c.MemoryContext
 
+	reply, err := geminiGenerate(contents, sysPrompt, 100)
+	if err != nil {
+		return "", err
+	}
+
+	// Commit both turns only after a successful response, and keep
+	// history bounded so long calls do not grow the prompt forever.
+	c.History = append(contents, GeminiContent{
+		Role:  "model",
+		Parts: []GeminiPart{{Text: reply}},
+	})
+	const maxHistoryTurns = 20
+	if len(c.History) > maxHistoryTurns {
+		c.History = c.History[len(c.History)-maxHistoryTurns:]
+	}
+
+	return reply, nil
+}
+
+// geminiGenerate sends one generateContent request with model fallback
+// and returns the reply text.
+func geminiGenerate(contents []GeminiContent, sysPrompt string, maxTokens int) (string, error) {
+	apiKey := AppConfig.GeminiAPI
+	if apiKey == "" {
+		return "", fmt.Errorf("GEMINI_API key is not configured")
+	}
 	reqBody := GeminiRequest{
 		Contents: contents,
 		SystemInstruction: &GeminiSystemInstruction{
@@ -79,7 +109,7 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 		},
 		GenerationConfig: map[string]interface{}{
 			"temperature":     0.7,
-			"maxOutputTokens": 100,
+			"maxOutputTokens": maxTokens,
 		},
 	}
 
@@ -169,16 +199,67 @@ func (c *Conversation) Chat(userPrompt string) (string, error) {
 		return "", fmt.Errorf("empty response text from Gemini")
 	}
 
-	// Commit both turns only after a successful response, and keep
-	// history bounded so long calls do not grow the prompt forever.
-	c.History = append(contents, GeminiContent{
-		Role:  "model",
-		Parts: []GeminiPart{{Text: reply}},
-	})
-	const maxHistoryTurns = 20
-	if len(c.History) > maxHistoryTurns {
-		c.History = c.History[len(c.History)-maxHistoryTurns:]
-	}
-
 	return reply, nil
+}
+
+// SummarizeCall asks Gemini to merge a finished call into the caller's
+// long-term memory. Falls back to a local excerpt if the API fails, so
+// memory and the after-call summary still work offline.
+func SummarizeCall(history []GeminiContent, previous string) string {
+	var transcript strings.Builder
+	for _, turn := range history {
+		who := "Penelepon"
+		if turn.Role == "model" {
+			who = "Asisten"
+		}
+		for _, part := range turn.Parts {
+			transcript.WriteString(who + ": " + part.Text + "\n")
+		}
+	}
+	if transcript.Len() == 0 {
+		return previous
+	}
+	prompt := "Ringkas panggilan ini untuk ingatan jangka panjang asisten. " +
+		"Tulis maksimal 5 kalimat Bahasa Indonesia: siapa peneleponnya bila disebut, " +
+		"topik dan keputusan penting, janji/tindak lanjut, dan hal personal yang layak diingat. " +
+		"Jangan mengarang.\n"
+	if previous != "" {
+		prompt += "Ingatan sebelumnya: " + previous + "\nGabungkan, yang baru menggantikan yang lama bila bertentangan.\n"
+	}
+	prompt += "Transkrip:\n" + transcript.String()
+	summary, err := geminiGenerate([]GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: prompt}}}},
+		"Kamu penulis ringkasan yang ringkas dan akurat.", 400)
+	if err != nil || strings.TrimSpace(summary) == "" {
+		return fallbackSummary(history, previous)
+	}
+	return strings.TrimSpace(summary)
+}
+
+func fallbackSummary(history []GeminiContent, previous string) string {
+	var topics []string
+	for _, turn := range history {
+		if turn.Role != "user" {
+			continue
+		}
+		for _, part := range turn.Parts {
+			t := strings.TrimSpace(part.Text)
+			if len(t) > 120 {
+				t = t[:120] + "..."
+			}
+			if t != "" {
+				topics = append(topics, t)
+			}
+		}
+	}
+	if len(topics) == 0 {
+		return previous
+	}
+	if len(topics) > 5 {
+		topics = topics[len(topics)-5:]
+	}
+	s := "Panggilan terakhir membahas: " + strings.Join(topics, "; ")
+	if previous != "" {
+		s = previous + " " + s
+	}
+	return s
 }

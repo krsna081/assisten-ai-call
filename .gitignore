@@ -37,3 +37,6 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+
+# Per-caller memory (contains call summaries)
+data/

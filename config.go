@@ -11,21 +11,23 @@ import (
 )
 
 type Config struct {
-	GroqAPI       string
-	GeminiAPI     string
-	GeminiModel   string
-	OpenAIAPI     string
-	ElevenAPI     string
-	SystemPrompt  string
-	PromptLang    string
-	TTSEngine     string // "geminitts", "edgetts", "elevenlabs", "openai", "animetts", "google"
-	TTSCharacter  string
-	TTSVoice      string // Voice for Gemini TTS ("Puck", "Kore", "Aoede"), Edge TTS ("ms-MY-YasminNeural"), OpenAI ("nova")
-	ElevenVoiceID string // ElevenLabs Voice ID
-	TTSLang       string
-	TTSSpeed      float64
-	TTSPitch      string // Edge TTS Pitch (e.g. "+0Hz", "-1Hz")
-	Owners        []string
+	GroqAPI          string
+	GeminiAPI        string
+	GeminiModel      string
+	OpenAIAPI        string
+	ElevenAPI        string
+	SystemPrompt     string
+	PromptLang       string
+	TTSEngine        string // "geminitts", "edgetts", "elevenlabs", "openai", "animetts", "google"
+	TTSCharacter     string
+	TTSVoice         string // Voice for Gemini TTS ("Puck", "Kore", "Aoede"), Edge TTS ("ms-MY-YasminNeural"), OpenAI ("nova")
+	ElevenVoiceID    string // ElevenLabs Voice ID
+	TTSLang          string
+	TTSSpeed         float64
+	TTSPitch         string // Edge TTS Pitch (e.g. "+0Hz", "-1Hz")
+	Owners           []string
+	MemoryFile       string
+	SummaryAfterCall bool
 }
 
 var AppConfig *Config
@@ -144,22 +146,30 @@ func LoadConfig() *Config {
 		}
 	}
 
+	memoryFile := os.Getenv("MEMORY_FILE")
+	summaryAfter := true
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("SUMMARY_AFTER_CALL"))); v == "false" || v == "0" || v == "off" {
+		summaryAfter = false
+	}
+
 	AppConfig = &Config{
-		GroqAPI:       groqAPI,
-		GeminiAPI:     geminiAPI,
-		GeminiModel:   geminiModel,
-		OpenAIAPI:     openAIAPI,
-		ElevenAPI:     elevenAPI,
-		SystemPrompt:  sysPrompt,
-		PromptLang:    promptLang,
-		TTSEngine:     ttsEngine,
-		TTSCharacter:  ttsChar,
-		TTSVoice:      ttsVoice,
-		ElevenVoiceID: elevenVoiceID,
-		TTSLang:       ttsLang,
-		TTSSpeed:      ttsSpeed,
-		TTSPitch:      ttsPitch,
-		Owners:        owners,
+		GroqAPI:          groqAPI,
+		GeminiAPI:        geminiAPI,
+		GeminiModel:      geminiModel,
+		OpenAIAPI:        openAIAPI,
+		ElevenAPI:        elevenAPI,
+		SystemPrompt:     sysPrompt,
+		PromptLang:       promptLang,
+		TTSEngine:        ttsEngine,
+		TTSCharacter:     ttsChar,
+		TTSVoice:         ttsVoice,
+		ElevenVoiceID:    elevenVoiceID,
+		TTSLang:          ttsLang,
+		TTSSpeed:         ttsSpeed,
+		TTSPitch:         ttsPitch,
+		Owners:           owners,
+		MemoryFile:       memoryFile,
+		SummaryAfterCall: summaryAfter,
 	}
 
 	if AppConfig.GroqAPI == "" {

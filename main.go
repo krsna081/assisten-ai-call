@@ -23,6 +23,8 @@ import (
 )
 
 var botStartTime = time.Now()
+var memoryStore *MemoryStore
+var sendCallSummary func(phone, text string)
 
 func main() {
 	log.Println("==================================================")
@@ -58,6 +60,20 @@ func main() {
 	clientLog := waLog.Stdout("Client", "INFO", true)
 	waClient := whatsmeow.NewClient(deviceStore, clientLog)
 
+	// Per-caller persistent memory
+	memoryStore, err = NewMemoryStore(cfg.MemoryFile)
+	if err != nil {
+		log.Printf("[Memory] Failed to open memory store: %v (continuing without memory)", err)
+	}
+	sendCallSummary = func(phone, text string) {
+		jid := types.NewJID(normalizePhone(phone), types.DefaultUserServer)
+		if _, err := waClient.SendMessage(context.Background(), jid, &waProto.Message{
+			Conversation: buildStringPointer(text),
+		}); err != nil {
+			log.Printf("[Memory] Failed to send call summary: %v", err)
+		}
+	}
+
 	// Initialize meowcaller client
 	callerClient := meowcaller.NewClient(waClient)
 
@@ -78,7 +94,7 @@ func main() {
 			return
 		}
 
-		session := NewAICallSession(call)
+		session := NewAICallSession(call, memoryStore, sendCallSummary)
 		call.OnEnd(func(reason string) {
 			log.Printf("[Call] Call ended (Reason: %s)", reason)
 			session.Stop()
@@ -161,6 +177,8 @@ func handleMessage(client *whatsmeow.Client, callerClient *meowcaller.Client, ms
 📊 *Informasi & Status Bot:*
 • *!status* / *.ping*
   ↳ Cek status sistem, uptime, memori, & rincian bot.
+• *!memory* / *!forget*
+  ↳ Lihat / hapus ingatan asisten tentangmu (per nomor, persisten).
 • *!owner* / *.owner*
   ↳ Cek status whitelist owner bot.
 • *!help* / *.menu*
@@ -240,6 +258,24 @@ func handleMessage(client *whatsmeow.Client, callerClient *meowcaller.Client, ms
 		AppConfig.TTSVoice = newVoice
 		sendReply(client, msg, fmt.Sprintf("✅ Berhasil mengubah TTS Voice ke: *%s*", newVoice))
 
+	case "!memory", ".memory":
+		if memoryStore == nil {
+			sendReply(client, msg, "Ingatan per penelepon sedang tidak aktif.")
+			return
+		}
+		if m := memoryStore.Get(msg.Info.Sender.User); m != nil && m.Summary != "" {
+			sendReply(client, msg, fmt.Sprintf("🧠 *Ingatanku tentangmu* (%d panggilan)\n\n%s\n\n_Ketik !forget untuk menghapus._", m.CallCount, m.Summary))
+		} else {
+			sendReply(client, msg, "Belum ada ingatan tentangmu. Ingatan dibuat otomatis setelah panggilan selesai.")
+		}
+
+	case "!forget", ".forget":
+		if memoryStore != nil && memoryStore.Forget(msg.Info.Sender.User) {
+			sendReply(client, msg, "✅ Ingatanku tentangmu sudah kuhapus.")
+		} else {
+			sendReply(client, msg, "Tidak ada ingatan tentangmu yang perlu dihapus.")
+		}
+
 	case "!aicall", ".aicall", "!call", ".call":
 		senderUser := msg.Info.Sender.User
 		if !IsOwner(senderUser) {
@@ -274,7 +310,7 @@ func handleMessage(client *whatsmeow.Client, callerClient *meowcaller.Client, ms
 			return
 		}
 
-		session := NewAICallSession(call)
+		session := NewAICallSession(call, memoryStore, sendCallSummary)
 		call.OnEnd(func(reason string) {
 			log.Printf("[Call] Call with %s ended: %s", targetJID.String(), reason)
 			session.Stop()
